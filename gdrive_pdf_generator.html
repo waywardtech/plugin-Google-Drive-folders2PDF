@@ -890,7 +890,7 @@ function renderAuth() {
   if (!S.clientId) {
     const input = el('input', { type: 'text', id: 'clientIdInput', placeholder: 'xxxxxxxx.apps.googleusercontent.com', autocomplete: 'off' });
     body.append(
-      el('p', { class: 'hint' }, 'First-time setup: paste your Google OAuth Web Client ID below. It is not a secret and is remembered in this browser.'),
+      el('p', { class: 'hint' }, 'This tool turns Google Drive folders into PDFs. To connect it to your Drive, it needs a Google client ID of your own: a free, one-time setup, explained in the notes below. The ID is not a secret and is remembered in this browser.'),
       input,
       el('div', { style: 'margin-top:10px' }, el('button', {
         class: 'primary',
