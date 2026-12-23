@@ -1,8 +1,13 @@
 # Drive PDF Consolidator
 
-**Try it live:** [waywardtech.github.io/plugin-Google-Drive-folders2PDF](https://waywardtech.github.io/plugin-Google-Drive-folders2PDF/)
+**Turns Google Drive folders into PDFs, in your browser.** Tick the files and folders you want. It makes a PDF of each file with a cover page, and can combine everything into one PDF, split into numbered volumes.
 
-Single-file browser tool that signs in with Google, lets you pick files and folders from Google Drive, generates a PDF per file (with a cover page showing filename, folder, type, page count, and generated time), splits output into numbered volumes, and optionally consolidates everything into one PDF.
+![The tool with a sample project open: two folders and a document ticked, and the output settings beside them](docs/screenshot.png)
+<sub>Shown with sample data.</sub>
+
+**[Open the tool](https://waywardtech.github.io/plugin-Google-Drive-folders2PDF/)**. Before it can read your Drive, it needs a Google client ID of your own: a free, one-time setup, [explained below](#setup-one-time). There is no server, and your files go only between your browser and Google.
+
+Each cover page shows the file's name, folder, type, page count and the time it was made.
 
 - `gdrive_pdf_generator.html` — the entire app, running 100% client-side in your browser (served over HTTPS, not `file://`).
 
