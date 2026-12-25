@@ -9,7 +9,9 @@
 
 Each cover page shows the file's name, folder, type, page count and the time it was made.
 
-- `gdrive_pdf_generator.html` — the entire app, running 100% client-side in your browser (served over HTTPS, not `file://`).
+- `gdrive_pdf_generator.html` — the app entry point, running 100% client-side in your browser (served over HTTPS, not `file://`).
+
+Keep the bundled `vendor/` directory beside the HTML file when hosting. Local PDF links remain available until Reset or page close. Drive cleanup runs only when every input succeeds.
 
 ## Features
 
