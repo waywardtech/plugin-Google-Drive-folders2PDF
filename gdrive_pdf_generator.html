@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Drive PDF Consolidator</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script src="vendor/pdf-lib-1.17.1.min.js"></script>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 <style>
   :root {
@@ -148,7 +148,9 @@
         </div>
         <div class="progress"><div id="progFill"></div></div>
         <div class="hint" id="progText"></div>
-        <div class="log" id="log"></div>
+        <div class="log" id="log" aria-live="polite"></div>
+        <div class="hint">If your browser blocks automatic downloads, save each PDF below. Reset clears these links.</div>
+        <ul id="downloads" style="overflow-wrap:anywhere"></ul>
       </section>
     </div>
   </div>
@@ -177,7 +179,7 @@
 </div>
 
 <script>
-const { PDFDocument, StandardFonts, rgb } = PDFLib;
+const { PDFDocument, StandardFonts, rgb } = window.PDFLib || {};
 
 const CONFIG = {
   clientId: '',   // optional: paste your OAuth Web Client ID here, or enter it in the page
@@ -342,6 +344,7 @@ function signOut() {
   if (S.token && window.google && google.accounts && google.accounts.oauth2) google.accounts.oauth2.revoke(S.token, () => {});
   S.token = null; S.tokenExpiry = 0; S.signedIn = false; S.user = null;
   S.selected.clear();
+  S.pathCache.clear();
   S.browse.stack = [{ id: 'root', name: 'My Drive' }];
   S.browse.query = ''; $('srcSearch').value = '';
   S.dest.id = null; S.dest.path = null;
@@ -708,7 +711,7 @@ async function buildDocument(f, kind) {
   if (kind === 'jpg') img = await out.embedJpg(bytes);
   else if (kind === 'png') img = await out.embedPng(bytes);
   else {
-    src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    src = await PDFDocument.load(bytes);
     pages = src.getPageCount();
   }
   await addCover(out, { name: f.name, folder: f.parentPath.join(' / '), type: TYPE_LABEL[kind], pages });
@@ -742,11 +745,9 @@ async function splitVolumes(doc, size) {
 
 function downloadBytes(name, bytes) {
   const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-  const a = el('a', { href: url, download: name });
-  document.body.append(a);
+  const a = el('a', { href: url, download: name }, name);
+  $('downloads').append(el('li', {}, a));
   a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
 const stripExt = (name) => (name.replace(/\.[^.]+$/, '') || 'Untitled');
@@ -771,7 +772,7 @@ async function crawl(folderId, pathArr, out, visited) {
 
 async function expandSelection() {
   const out = [], seen = new Set();
-  for (const item of S.selected.values()) {
+  for (const item of Array.from(S.selected.values())) {
     if (isFolder(item)) {
       const found = [];
       await crawl(item.id, [...(item.parentPath || []), item.name], found, new Set());
@@ -787,6 +788,8 @@ async function expandSelection() {
 /* ---------- run ---------- */
 async function runJob() {
   if (S.running) return;
+  if (!PDFDocument) return log('PDF library unavailable. Reload the page or restore the vendor folder.', 'error');
+  const destination = { id: S.dest.id, path: S.dest.path };
   const mode = $('saveMode').value;
   const pagesPer = clampPages();
   $('pagesPerVol').value = pagesPer;
@@ -802,9 +805,13 @@ async function runJob() {
 
   S.running = true;
   $('runBtn').disabled = true;
+  $('resetBtn').disabled = true;
+  $('chooseDest').disabled = true;
+  $('saveMode').disabled = true;
   const stats = { files: 0, volumes: 0, skipped: [] };
   const trashIds = [];
-  const perFile = [];
+  let combined;
+  let written = 0;
   const used = new Set();
 
   try {
@@ -815,15 +822,17 @@ async function runJob() {
     stats.files = files.length;
     log(`${files.length} file(s) found. Generating PDFs at ${pagesPer} pages per volume.`);
 
+    if (consolidate) combined = await PDFDocument.create();
+
     // Generated (per-file) output. With clean-up on, Drive copies are trashed afterwards and local copies are never written.
     const emit = async (name, bytes, final) => {
       if (mode === 'drive') {
-        const f = await uploadFile(name, bytes, S.dest.id);
+        const f = await uploadFile(name, bytes, destination.id);
         if (!final && cleanup) trashIds.push(f.id);
-        log(`Saved ${name} to ${S.dest.path}.`, 'success');
+        log(`Saved ${name} to ${destination.path}.`, 'success');
       } else if (final || !cleanup) {
         downloadBytes(name, bytes);
-        log(`Downloaded ${name}.`, 'success');
+        log(`Ready to download ${name}.`, 'success');
       }
     };
 
@@ -838,40 +847,43 @@ async function runJob() {
       }
       try {
         const doc = await buildDocument(f, kind);
-        const base = uniqueName(stripExt(f.name), used);
-        const vols = await splitVolumes(doc, pagesPer);
+        const base = uniqueName(cleanName(stripExt(f.name)) || 'Untitled', used);
+        const vols = cleanup && mode === 'local' ? [] : await splitVolumes(doc, pagesPer);
         for (const v of vols) {
           await emit(`${base}${v.suffix}.pdf`, v.bytes, false);
           stats.volumes++;
         }
-        if (consolidate) perFile.push(doc);
+        if (combined) {
+          // Flush newly embedded images and fonts before copying their page objects.
+          await doc.flush();
+          const copied = await combined.copyPages(doc, doc.getPageIndices());
+          copied.forEach(page => combined.addPage(page));
+        }
+        written++;
       } catch (e) {
         stats.skipped.push(`${f.name} (${e.message})`);
         log(`Failed ${f.name}: ${e.message}`, 'error');
       }
     }
 
-    if (consolidate && perFile.length) {
+    if (!written) throw new Error('No supported document was generated. See the file errors above.');
+    if (combined) {
       setProgress(files.length, files.length, 'Consolidating');
-      const all = await PDFDocument.create();
-      for (const d of perFile) {
-        const pages = await all.copyPages(d, d.getPageIndices());
-        pages.forEach((p) => all.addPage(p));
-      }
-      const vols = await splitVolumes(all, pagesPer);
+      const vols = await splitVolumes(combined, pagesPer);
       for (const v of vols) {
         await emit(`${outName}${v.suffix}.pdf`, v.bytes, true);
         stats.volumes++;
       }
-      if (cleanup && mode === 'drive' && trashIds.length) {
+      if (cleanup && mode === 'drive' && trashIds.length && !stats.skipped.length) {
         setProgress(files.length, files.length, 'Cleaning up generated PDFs');
         for (const id of trashIds) await trashFile(id);
         log(`Moved ${trashIds.length} generated PDF(s) to Trash.`, 'success');
       }
     }
 
-    setProgress(1, 1, 'Complete');
-    log(`Done. ${stats.volumes} PDF file(s) written, ${stats.skipped.length} skipped.`, 'success');
+    if (stats.skipped.length && trashIds.length) log('Kept generated Drive copies because some inputs were skipped.', 'error');
+    setProgress(1, 1, stats.skipped.length ? 'Partial output' : 'Complete');
+    log(`Done. ${stats.volumes} PDF file(s) generated, ${stats.skipped.length} skipped.`, 'success');
     if (stats.skipped.length) log('Skipped: ' + stats.skipped.join('; '), 'error');
   } catch (e) {
     log(`Stopped: ${e.message}`, 'error');
@@ -880,6 +892,9 @@ async function runJob() {
   } finally {
     S.running = false;
     $('runBtn').disabled = false;
+    $('resetBtn').disabled = false;
+    $('chooseDest').disabled = false;
+    $('saveMode').disabled = false;
   }
 }
 
@@ -963,6 +978,8 @@ function resetAll() {
   $('optConsolidate').checked = true;
   $('optCleanup').checked = false;
   $('saveMode').value = 'drive';
+  for (const link of $('downloads').querySelectorAll('a')) URL.revokeObjectURL(link.href);
+  $('downloads').replaceChildren();
   $('log').replaceChildren();
   setProgress(0, 0, '');
   renderAll();
@@ -994,6 +1011,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   renderAll();
+  if (!PDFDocument) log('PDF library unavailable. Reload the page or restore the vendor folder.', 'error');
   if (S.clientId) initAuth();
   log('Ready. Sign in with Google to browse your Drive.');
 });
