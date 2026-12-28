@@ -369,32 +369,40 @@ async function api(url, opts = {}) {
 
 async function getJson(url) { return (await api(url)).json(); }
 
-async function listChildren(folderId, foldersOnly = false) {
-  const out = [];
-  let pageToken = '';
-  let q = `'${folderId}' in parents and trashed = false`;
+async function listDriveFiles(q, foldersOnly, orderBy) {
   if (foldersOnly) q += ` and mimeType = '${FOLDER}'`;
-  do {
-    const p = new URLSearchParams({
-      q, fields: 'nextPageToken,files(id,name,mimeType,size,parents)', pageSize: '1000',
-      orderBy: 'folder,name', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
-    });
-    if (pageToken) p.set('pageToken', pageToken);
-    const j = await getJson(`${DRIVE}/files?${p}`);
-    out.push(...(j.files || []));
-    pageToken = j.nextPageToken || '';
-  } while (pageToken);
-  return out;
+  const params = new URLSearchParams({
+    q, fields: 'nextPageToken,incompleteSearch,files(id,name,mimeType,size,parents)',
+    pageSize: '1000', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
+  });
+  if (orderBy) params.set('orderBy', orderBy);
+  const files = [], tokens = new Set();
+  while (true) {
+    const page = await getJson(`${DRIVE}/files?${params}`);
+    if (page.incompleteSearch) throw new Error('Drive returned incomplete results. Narrow the search or choose a specific folder.');
+    files.push(...(page.files || []));
+    if (!page.nextPageToken) return files;
+    if (tokens.has(page.nextPageToken)) throw new Error('Drive repeated a page token. Please retry.');
+    tokens.add(page.nextPageToken);
+    params.set('pageToken', page.nextPageToken);
+  }
+}
+
+function listChildren(folderId, foldersOnly = false) {
+  return listDriveFiles(`'${folderId}' in parents and trashed = false`, foldersOnly, 'folder,name');
 }
 
 async function searchDrive(text, foldersOnly) {
-  let q = `name contains '${escQ(text)}' and trashed = false`;
-  if (foldersOnly) q += ` and mimeType = '${FOLDER}'`;
-  const p = new URLSearchParams({
-    q, fields: 'files(id,name,mimeType,size,parents)', pageSize: '100',
-    supportsAllDrives: 'true', includeItemsFromAllDrives: 'true'
-  });
-  return (await getJson(`${DRIVE}/files?${p}`)).files || [];
+  const files = await listDriveFiles(`name contains '${escQ(text)}' and trashed = false`, foldersOnly);
+  // Resolve a bounded batch of parent paths at a time, preserving result order.
+  const results = [];
+  for (let start = 0; start < files.length; start += 8) {
+    const batch = files.slice(start, start + 8);
+    results.push(...await Promise.all(batch.map(async file => ({
+      ...file, parentPath: await parentNames(file.parents?.[0])
+    }))));
+  }
+  return results;
 }
 
 // Returns [{id,name}, ...] from My Drive down to (and including) the folder.
@@ -445,8 +453,7 @@ async function loadBrowse() {
   if (S.signedIn) {
     try {
       if (S.browse.query) {
-        const raw = await searchDrive(S.browse.query, false);
-        items = await Promise.all(raw.map(async (f) => ({ ...f, parentPath: await parentNames(f.parents && f.parents[0]) })));
+        items = await searchDrive(S.browse.query, false);
       } else {
         const cur = S.browse.stack[S.browse.stack.length - 1];
         const names = S.browse.stack.map((c) => c.name);
@@ -560,8 +567,7 @@ async function loadDest() {
   if (S.signedIn) {
     try {
       if (S.dest.query) {
-        const raw = await searchDrive(S.dest.query, true);
-        items = await Promise.all(raw.map(async (f) => ({ ...f, parentPath: await parentNames(f.parents && f.parents[0]) })));
+        items = await searchDrive(S.dest.query, true);
       } else {
         items = await listChildren(S.dest.stack[S.dest.stack.length - 1].id, true);
       }
@@ -810,6 +816,7 @@ async function runJob() {
   $('saveMode').disabled = true;
   const stats = { files: 0, volumes: 0, skipped: [] };
   const trashIds = [];
+  let cleanupStarted = false, confirmed = 0;
   let combined;
   let written = 0;
   const used = new Set();
@@ -825,7 +832,8 @@ async function runJob() {
     if (consolidate) combined = await PDFDocument.create();
 
     // Generated (per-file) output. With clean-up on, Drive copies are trashed afterwards and local copies are never written.
-    const emit = async (name, bytes, final) => {
+    const emit = async (stem, bytes, final) => {
+      const name = uniqueName(stem, used) + '.pdf';
       if (mode === 'drive') {
         const f = await uploadFile(name, bytes, destination.id);
         if (!final && cleanup) trashIds.push(f.id);
@@ -847,10 +855,10 @@ async function runJob() {
       }
       try {
         const doc = await buildDocument(f, kind);
-        const base = uniqueName(cleanName(stripExt(f.name)) || 'Untitled', used);
+        const base = cleanName(stripExt(f.name)) || 'Untitled';
         const vols = cleanup && mode === 'local' ? [] : await splitVolumes(doc, pagesPer);
         for (const v of vols) {
-          await emit(`${base}${v.suffix}.pdf`, v.bytes, false);
+          await emit(`${base}${v.suffix}`, v.bytes, false);
           stats.volumes++;
         }
         if (combined) {
@@ -871,12 +879,16 @@ async function runJob() {
       setProgress(files.length, files.length, 'Consolidating');
       const vols = await splitVolumes(combined, pagesPer);
       for (const v of vols) {
-        await emit(`${outName}${v.suffix}.pdf`, v.bytes, true);
+        await emit(`${outName}${v.suffix}`, v.bytes, true);
         stats.volumes++;
       }
       if (cleanup && mode === 'drive' && trashIds.length && !stats.skipped.length) {
         setProgress(files.length, files.length, 'Cleaning up generated PDFs');
-        for (const id of trashIds) await trashFile(id);
+        cleanupStarted = true;
+        for (const id of trashIds) {
+          await trashFile(id);
+          confirmed++;
+        }
         log(`Moved ${trashIds.length} generated PDF(s) to Trash.`, 'success');
       }
     }
@@ -886,6 +898,11 @@ async function runJob() {
     log(`Done. ${stats.volumes} PDF file(s) generated, ${stats.skipped.length} skipped.`, 'success');
     if (stats.skipped.length) log('Skipped: ' + stats.skipped.join('; '), 'error');
   } catch (e) {
+    if (cleanupStarted) {
+      log(`Consolidated PDFs saved. Confirmed ${confirmed} of ${trashIds.length} temporary copies moved to Trash. Check Drive before retrying. ${e.message}`, 'error');
+      setProgress(1, 1, 'Cleanup incomplete');
+      return;
+    }
     log(`Stopped: ${e.message}`, 'error');
     if (trashIds.length) log(`${trashIds.length} generated PDF(s) were kept in Drive because the run did not finish.`, 'error');
     setProgress(0, 1, 'Stopped');
