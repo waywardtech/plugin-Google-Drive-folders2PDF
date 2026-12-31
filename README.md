@@ -15,7 +15,7 @@ Keep `gdrive_pdf_generator.js` and the bundled `vendor/` directory beside `gdriv
 
 ## Install as a Chrome Extension (unpacked)
 
-1. Unzip the release folder (so `manifest.json` is directly inside the selected folder).
+1. Download `plugin-Google-Drive-folders2PDF.zip` from [GitHub Releases](https://github.com/waywardtech/plugin-Google-Drive-folders2PDF/releases/latest) and unzip it (so `manifest.json` is directly inside the extracted folder).
 2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the folder containing `manifest.json`.
 3. Click the **Drive PDF Consolidator** toolbar icon to open the app in a tab.
 4. Open **Setup notes** in the app and copy the shown `https://<extension-id>.chromiumapp.org/` URL into your Google OAuth Web client's **Authorised redirect URIs**. (Note: moving the unpacked folder or publishing to the Chrome Web Store changes the extension ID, so update the redirect URI if the ID changes.)
@@ -36,7 +36,7 @@ Keep `gdrive_pdf_generator.js` and the bundled `vendor/` directory beside `gdriv
 2. OAuth consent screen: External, add your Google account as a test user. Scopes: Drive, `openid`, `email`, `profile`.
 3. Credentials → Create credentials → **OAuth client ID** → Web application.
 4. Authorised JavaScript origins (for web hosting): the origin the page is served from, e.g. `https://waywardtech.github.io` (no path; `file://` is not accepted by Google). If running as a Chrome extension, add the `https://<extension-id>.chromiumapp.org/` URL shown in the app's Setup notes under **Authorised redirect URIs** instead.
-5. Open the page and paste the client ID (stored in your browser only, or set `CONFIG.clientId` in the file).
+5. Open the page and paste the client ID (stored in your browser only, or set `CONFIG.clientId` in `gdrive_pdf_generator.js`).
 
 ## Limits
 
