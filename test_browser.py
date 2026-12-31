@@ -1,9 +1,13 @@
 """Offline browser regression. Requires Python Playwright and Edge or Chrome (BROWSER_CHANNEL), no Google account."""
 from pathlib import Path
+import json
 import os
+import re
+import struct
 from playwright.sync_api import sync_playwright
 
-url = Path(__file__).resolve().with_name('gdrive_pdf_generator.html').as_uri()
+repo_dir = Path(__file__).resolve().parent
+url = repo_dir.joinpath('gdrive_pdf_generator.html').as_uri()
 
 
 def new_offline_page(browser, errors):
@@ -573,7 +577,120 @@ with sync_playwright() as pw:
         assert pdf_res['uploadedNames'] == ['Dr. Smith v1.2.pdf', 'Binder.pdf'], pdf_res
         p.close()
 
+        # 7. Chrome Extension MV3 manifest, icons, CSP compliance, and chrome.identity.launchWebAuthFlow auth
+        manifest = json.loads((repo_dir / 'manifest.json').read_text(encoding='utf-8'))
+        assert manifest['manifest_version'] == 3, manifest
+        assert 'identity' in manifest.get('permissions', []), manifest
+        sw_path = repo_dir / manifest['background']['service_worker']
+        assert sw_path.is_file(), sw_path
+        for icon_map in (manifest['icons'], manifest['action']['default_icon']):
+            for size_key, rel_path in icon_map.items():
+                icon_file = repo_dir / rel_path
+                assert icon_file.is_file(), icon_file
+                raw = icon_file.read_bytes()
+                assert raw[:8] == b'\x89PNG\r\n\x1a\n', icon_file
+                w, h = struct.unpack('>II', raw[16:24])
+                assert (w, h) == (int(size_key), int(size_key)), (rel_path, w, h)
+        html_src = (repo_dir / 'gdrive_pdf_generator.html').read_text(encoding='utf-8')
+        assert not re.search(r'<script(?![^>]*\bsrc=)[^>]*>', html_src, re.I), 'Inline <script> breaks MV3 CSP'
+        assert not re.search(r'<script[^>]*\bsrc=["\']https?://', html_src, re.I), 'Remote <script> breaks MV3 CSP'
+
+        p = new_offline_page(browser, errors)
+        ext_res = p.evaluate("""async () => {
+          const redirect = 'https://exttest123.chromiumapp.org/';
+          const flowCalls = [];
+          const revoked = [];
+          const origFetch = window.fetch;
+          window.fetch = async (u, opts) => {
+            if (String(u).includes('oauth2.googleapis.com/revoke')) {
+              revoked.push(opts && opts.body);
+              return { ok: true, status: 200 };
+            }
+            if (String(u).includes('userinfo')) {
+              return { ok: true, status: 200, json: async () => ({ email: 'ext@example.com', name: 'Ext User' }) };
+            }
+            return origFetch(u, opts);
+          };
+          let flowMode = 'ok';
+          window.chrome = {
+            identity: {
+              getRedirectURL: () => redirect,
+              launchWebAuthFlow: async ({ url: authUrl, interactive }) => {
+                const parsed = new URL(authUrl);
+                flowCalls.push({
+                  interactive,
+                  clientId: parsed.searchParams.get('client_id'),
+                  redirectUri: parsed.searchParams.get('redirect_uri'),
+                  responseType: parsed.searchParams.get('response_type'),
+                  prompt: parsed.searchParams.get('prompt'),
+                  state: parsed.searchParams.get('state')
+                });
+                const st = parsed.searchParams.get('state');
+                if (flowMode === 'mismatch') {
+                  return `${redirect}#access_token=bad&expires_in=3600&scope=${encodeURIComponent(DRIVE_SCOPE)}&state=wrong`;
+                }
+                if (flowMode === 'cancel') {
+                  throw new Error('The user did not approve access.');
+                }
+                const tok = interactive ? 'ext-tok-1' : 'ext-tok-refreshed';
+                return `${redirect}#access_token=${tok}&expires_in=3600&scope=${encodeURIComponent(DRIVE_SCOPE)}&state=${st}`;
+              }
+            }
+          };
+          listChildren = async () => [];
+          renderAuth();
+          const notesHasRedirect = document.querySelector('details.notes').textContent.includes(redirect);
+          S.clientId = 'my-ext-client.apps.googleusercontent.com';
+          await initAuth();
+          const gisScripts = document.querySelectorAll('script[src*="accounts.google.com"]').length;
+          const btnReady = document.querySelector('#authBody button.primary').textContent === 'Sign in with Google'
+            && !document.querySelector('#authBody button.primary').disabled;
+
+          // State mismatch rejected cleanly
+          flowMode = 'mismatch';
+          signIn();
+          await new Promise(r => setTimeout(r, 20));
+          const signedInAfterMismatch = S.signedIn;
+
+          // Normal interactive sign-in succeeds
+          flowMode = 'ok';
+          signIn();
+          await new Promise(r => setTimeout(r, 30));
+          const afterSignIn = [S.signedIn, S.token, S.user && S.user.email];
+
+          // Silent token refresh via ensureToken uses interactive: false and prompt=none
+          S.token = null; S.tokenExpiry = 0;
+          const refreshed = await ensureToken();
+
+          // Cancel/error in silent refresh rejects ensureToken cleanly
+          S.token = null; S.tokenExpiry = 0;
+          flowMode = 'cancel';
+          let cancelErr = null;
+          try { await ensureToken(); } catch (e) { cancelErr = e.message; }
+
+          // Sign out revokes token via oauth2.googleapis.com/revoke
+          S.token = refreshed;
+          signOut();
+          await new Promise(r => setTimeout(r, 20));
+          window.fetch = origFetch;
+          return {
+            notesHasRedirect, gisScripts, btnReady,
+            signedInAfterMismatch, afterSignIn, refreshed,
+            cancelErr, revoked, flowCalls
+          };
+        }""")
+        assert ext_res['notesHasRedirect'] is True, ext_res
+        assert ext_res['gisScripts'] == 0 and ext_res['btnReady'] is True, ext_res
+        assert ext_res['signedInAfterMismatch'] is False, ext_res
+        assert ext_res['afterSignIn'] == [True, 'ext-tok-1', 'ext@example.com'], ext_res
+        assert ext_res['refreshed'] == 'ext-tok-refreshed', ext_res
+        assert ext_res['cancelErr'] == 'The user did not approve access.', ext_res
+        assert ext_res['revoked'] == ['token=ext-tok-refreshed'], ext_res
+        assert ext_res['flowCalls'][1]['interactive'] is True and ext_res['flowCalls'][1]['prompt'] == 'consent', ext_res
+        assert ext_res['flowCalls'][2]['interactive'] is False and ext_res['flowCalls'][2]['prompt'] == 'none', ext_res
+        p.close()
+
         assert not errors, errors
-        print("Offline rendering, controls, missing dependency, pagination, bounded lookups, partial cleanup, PDF readback and review-fix regressions passed")
+        print("Offline rendering, controls, missing dependency, pagination, bounded lookups, partial cleanup, PDF readback, review fixes and MV3 extension checks passed")
     finally:
         browser.close()
