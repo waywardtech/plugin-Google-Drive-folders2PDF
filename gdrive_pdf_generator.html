@@ -72,9 +72,9 @@
   .log .error { color: var(--danger); }
   details.notes { margin-top: 12px; font-size: 12px; color: var(--muted); }
   details.notes li { margin-bottom: 4px; }
-  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
-  .modal-bg[hidden] { display: none; }
-  .modal { background: #fff; border-radius: 12px; width: min(560px, 100%); max-height: 86vh; display: flex; flex-direction: column; box-shadow: 0 20px 60px rgba(0,0,0,.3); }
+  dialog.modal { border: 0; padding: 0; background: #fff; border-radius: 12px; width: min(560px, calc(100% - 32px)); max-height: 86vh; box-shadow: 0 20px 60px rgba(0,0,0,.3); overflow: hidden; }
+  dialog.modal[open] { display: flex; flex-direction: column; }
+  dialog.modal::backdrop { background: rgba(0,0,0,.45); }
   .modal header { display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--border); }
   .modal header h3 { margin: 0; font-size: 16px; }
   .modal .body { padding: 16px 20px; overflow: auto; flex: 1; }
@@ -101,7 +101,7 @@
 
       <section class="card">
         <h2>Sources</h2>
-        <input type="text" id="srcSearch" placeholder="Search Drive by name…" autocomplete="off">
+        <input type="text" class="search" id="srcSearch" placeholder="Search Drive by name…" autocomplete="off">
         <div class="crumbs" id="srcCrumbs"></div>
         <div class="list" id="srcList"></div>
         <div class="hint">Click a folder name to open it. Tick files or whole folders. A ticked folder includes everything inside it, including sub-folders.</div>
@@ -156,34 +156,34 @@
   </div>
 </div>
 
-<div class="modal-bg" id="destModal" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="destTitle">
-    <header>
-      <h3 id="destTitle">Choose destination folder</h3>
-      <button class="close" id="destClose" aria-label="Close">✕</button>
-    </header>
-    <div class="body">
-      <input type="text" id="destSearch" placeholder="Search folders by name…" autocomplete="off">
-      <div class="crumbs" id="destCrumbs" style="margin-top:10px"></div>
-      <div class="list" id="destList"></div>
-      <div class="hint">Click a folder name to open it. Click a row to pick it. If nothing is picked, the folder you are in is used.</div>
-    </div>
-    <footer>
-      <span class="path" id="destChosen"></span>
-      <span class="btnrow">
-        <button class="ghost" id="destCancel">Cancel</button>
-        <button class="primary" id="destConfirm">Use this folder</button>
-      </span>
-    </footer>
+<dialog class="modal" id="destModal" closedby="any" aria-labelledby="destTitle">
+  <header>
+    <h3 id="destTitle">Choose destination folder</h3>
+    <button type="button" class="close" id="destClose" aria-label="Close">✕</button>
+  </header>
+  <div class="body">
+    <input type="text" class="search" id="destSearch" placeholder="Search folders by name…" autocomplete="off">
+    <div class="crumbs" id="destCrumbs"></div>
+    <div class="list" id="destList"></div>
+    <div class="hint">Click a folder name to open it. Click a row to pick it. If nothing is picked, the folder you are in is used.</div>
   </div>
-</div>
+  <footer>
+    <span class="path" id="destChosen"></span>
+    <span class="btnrow">
+      <button type="button" class="ghost" id="destCancel">Cancel</button>
+      <button type="button" class="primary" id="destConfirm">Use this folder</button>
+    </span>
+  </footer>
+</dialog>
 
 <script>
 const { PDFDocument, StandardFonts, rgb } = window.PDFLib || {};
 
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
+const MULTIPART_LIMIT = 4 * 1024 * 1024;
 const CONFIG = {
   clientId: '',   // optional: paste your OAuth Web Client ID here, or enter it in the page
-  scopes: 'https://www.googleapis.com/auth/drive openid email profile',
+  scopes: `${DRIVE_SCOPE} openid email profile`,
   pagesMin: 200, pagesMax: 999, pagesDefault: 200
 };
 
@@ -206,15 +206,21 @@ const escQ = (s) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 const S = {
   clientId: '',
   tokenClient: null,
+  authReq: 0, authSession: 0, gisError: false,
   token: null, tokenExpiry: 0,
   signedIn: false, user: null,
   pending: null, refreshing: null,
   selected: new Map(),
   pathCache: new Map(),
+  pathInflight: new Map(),
   running: false,
   browse: { stack: [{ id: 'root', name: 'My Drive' }], items: [], query: '', req: 0, loading: false },
   dest: { stack: [{ id: 'root', name: 'My Drive' }], items: [], query: '', req: 0, loading: false, chosen: null, id: null, path: null }
 };
+
+let srcSearchTimer = null, destSearchTimer = null;
+function cancelSrcSearch() { clearTimeout(srcSearchTimer); srcSearchTimer = null; }
+function cancelDestSearch() { clearTimeout(destSearchTimer); destSearchTimer = null; }
 
 /* ---------- small DOM helper ---------- */
 function el(tag, attrs = {}, ...kids) {
@@ -222,7 +228,7 @@ function el(tag, attrs = {}, ...kids) {
   for (const [k, v] of Object.entries(attrs)) {
     if (v === null || v === undefined || v === false) continue;
     if (k === 'class') n.className = v;
-    else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+    else if (k.startsWith('on') && typeof v === 'function') n.addEventListener(k.slice(2), v);
     else if (k === 'checked' || k === 'disabled' || k === 'hidden') n[k] = true;
     else if (v === true) n.setAttribute(k, '');
     else n.setAttribute(k, String(v));
@@ -271,15 +277,31 @@ function waitForGis(ms = 10000) {
   });
 }
 
-async function initAuth() {
-  if (!S.clientId) return renderAuth();
+async function initAuth(reloadScript = false) {
+  const req = ++S.authReq;
+  const clientId = S.clientId;
+  S.tokenClient = null;
+  S.gisError = false;
+  renderAuth();
+  if (!clientId) return;
+  if (reloadScript && !(window.google && google.accounts && google.accounts.oauth2)) {
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.async = true;
+    document.head.append(s);
+  }
   try {
     await waitForGis();
+    if (req !== S.authReq || S.clientId !== clientId) return;
     S.tokenClient = google.accounts.oauth2.initTokenClient({
-      client_id: S.clientId,
+      client_id: clientId,
       scope: CONFIG.scopes,
-      callback: onToken,
+      callback: (resp) => {
+        if (req !== S.authReq) return;
+        return onToken(resp);
+      },
       error_callback: (err) => {
+        if (req !== S.authReq) return;
         const msg = (err && (err.message || err.type)) || 'cancelled';
         finishPending(new Error(msg));
         log(`Google sign-in did not complete (${msg}).`, 'error');
@@ -287,9 +309,11 @@ async function initAuth() {
       }
     });
   } catch (e) {
+    if (req !== S.authReq) return;
+    S.gisError = true;
     log(e.message, 'error');
   }
-  renderAuth();
+  if (req === S.authReq) renderAuth();
 }
 
 function signIn() {
@@ -297,24 +321,41 @@ function signIn() {
   S.tokenClient.requestAccessToken({ prompt: S.user ? '' : 'consent' });
 }
 
+function setUserForSession(session, user) {
+  if (session === S.authSession && S.signedIn) S.user = user;
+}
+
 async function onToken(resp) {
-  if (resp.error) {
-    const msg = resp.error_description || resp.error;
+  if (!resp || resp.error || !resp.access_token) {
+    const msg = (resp && (resp.error_description || resp.error)) || 'no access token returned';
     finishPending(new Error(msg));
     log(`Google sign-in failed: ${msg}`, 'error');
     renderAuth();
     return;
   }
+  if (typeof resp.scope === 'string' && !resp.scope.split(/\s+/).includes(DRIVE_SCOPE)) {
+    const msg = 'Google Drive permission was not granted. Sign in again and allow Drive access.';
+    if (window.google && google.accounts && google.accounts.oauth2) google.accounts.oauth2.revoke(resp.access_token, () => {});
+    finishPending(new Error(msg));
+    log(`Google sign-in failed: ${msg}`, 'error');
+    renderAuth();
+    return;
+  }
+  const session = ++S.authSession;
   const wasSignedIn = S.signedIn;
   S.token = resp.access_token;
   S.tokenExpiry = Date.now() + (Number(resp.expires_in) || 3600) * 1000 - 60000;
   S.signedIn = true;
   if (!S.user) {
+    let user = null;
     try {
       const r = await fetch('https://openidconnect.googleapis.com/v1/userinfo', { headers: { Authorization: 'Bearer ' + S.token } });
-      if (r.ok) S.user = await r.json();
+      if (r.ok) user = await r.json();
     } catch {}
+    if (session !== S.authSession || !S.signedIn) return;
+    if (user) setUserForSession(session, user);
   }
+  if (session !== S.authSession || !S.signedIn) return;
   finishPending(null);
   if (!wasSignedIn) log(`Signed in${S.user && S.user.email ? ' as ' + S.user.email : ''}.`, 'success');
   renderAuth();
@@ -332,37 +373,62 @@ function ensureToken() {
   if (S.token && Date.now() < S.tokenExpiry) return Promise.resolve(S.token);
   if (!S.tokenClient || !S.signedIn) return Promise.reject(new Error('Sign in with Google first'));
   if (!S.refreshing) {
+    let pending;
     S.refreshing = new Promise((resolve, reject) => {
-      S.pending = { resolve, reject };
+      pending = { resolve, reject };
+      S.pending = pending;
       S.tokenClient.requestAccessToken({ prompt: '' });
-    }).finally(() => { S.refreshing = null; });
+    }).finally(() => {
+      if (S.pending === pending) S.pending = null;
+      S.refreshing = null;
+    });
   }
-  return S.refreshing.then(() => S.token);
+  return S.refreshing.then(() => {
+    if (!S.token) throw new Error('Sign in with Google first');
+    return S.token;
+  });
 }
 
 function signOut() {
+  const wasSignedIn = S.signedIn;
+  S.authSession++;
+  finishPending(new Error('Signed out'));
   if (S.token && window.google && google.accounts && google.accounts.oauth2) google.accounts.oauth2.revoke(S.token, () => {});
   S.token = null; S.tokenExpiry = 0; S.signedIn = false; S.user = null;
   S.selected.clear();
   S.pathCache.clear();
+  S.pathInflight.clear();
+  cancelSrcSearch();
   S.browse.stack = [{ id: 'root', name: 'My Drive' }];
   S.browse.query = ''; $('srcSearch').value = '';
+  closeDest();
+  S.dest.stack = [{ id: 'root', name: 'My Drive' }];
+  S.dest.items = [];
+  S.dest.query = ''; $('destSearch').value = '';
+  S.dest.chosen = null;
   S.dest.id = null; S.dest.path = null;
   renderAll();
   loadBrowse();
-  log('Signed out.');
+  if (wasSignedIn) log('Signed out.');
 }
 
 /* ---------- Drive API ---------- */
-async function api(url, opts = {}) {
+async function readApiError(r) {
+  let msg = `${r.status} ${r.statusText}`;
+  try { const j = await r.json(); msg = (j.error && j.error.message) || msg; } catch {}
+  return msg;
+}
+
+async function api(url, opts = {}, retried = false) {
   const token = await ensureToken();
   const headers = { ...(opts.headers || {}), Authorization: 'Bearer ' + token };
   const r = await fetch(url, { ...opts, headers });
   if (!r.ok) {
-    let msg = `${r.status} ${r.statusText}`;
-    try { const j = await r.json(); msg = (j.error && j.error.message) || msg; } catch {}
-    if (r.status === 401) { S.token = null; S.tokenExpiry = 0; }
-    throw new Error(msg);
+    if (r.status === 401) {
+      if (S.token === token) { S.token = null; S.tokenExpiry = 0; }
+      if (!retried && S.signedIn && S.tokenClient) return api(url, opts, true);
+    }
+    throw new Error(await readApiError(r));
   }
   return r;
 }
@@ -389,7 +455,7 @@ async function listDriveFiles(q, foldersOnly, orderBy) {
 }
 
 function listChildren(folderId, foldersOnly = false) {
-  return listDriveFiles(`'${folderId}' in parents and trashed = false`, foldersOnly, 'folder,name');
+  return listDriveFiles(`'${escQ(folderId)}' in parents and trashed = false`, foldersOnly, 'folder,name');
 }
 
 async function searchDrive(text, foldersOnly) {
@@ -406,17 +472,30 @@ async function searchDrive(text, foldersOnly) {
 }
 
 // Returns [{id,name}, ...] from My Drive down to (and including) the folder.
-async function getFolderChain(id, depth = 0) {
-  if (!id || depth > 40) return [];
+async function getFolderChain(id, depth = 0, seen = new Set()) {
+  if (!id || depth > 40 || seen.has(id)) return [];
   if (S.pathCache.has(id)) return S.pathCache.get(id);
-  let chain = [];
-  try {
-    const m = await getJson(`${DRIVE}/files/${id}?fields=id,name,parents&supportsAllDrives=true`);
-    const up = m.parents && m.parents[0] ? await getFolderChain(m.parents[0], depth + 1) : [];
-    chain = [...up, { id: m.id, name: m.name }];
-  } catch { chain = []; }
-  S.pathCache.set(id, chain);
-  return chain;
+  if (depth === 0 && S.pathInflight.has(id)) return S.pathInflight.get(id);
+  const nextSeen = new Set(seen);
+  nextSeen.add(id);
+  const session = S.authSession;
+  const work = (async () => {
+    try {
+      const m = await getJson(`${DRIVE}/files/${encodeURIComponent(id)}?fields=id,name,parents&supportsAllDrives=true`);
+      const parentId = m.parents && m.parents[0];
+      if (parentId && nextSeen.has(parentId)) return [{ id: m.id, name: m.name }];
+      const up = parentId ? await getFolderChain(parentId, depth + 1, nextSeen) : [];
+      const chain = [...up, { id: m.id, name: m.name }];
+      if (session === S.authSession && (!parentId || up.length)) S.pathCache.set(id, chain);
+      return chain;
+    } catch {
+      return [];
+    } finally {
+      if (S.pathInflight.get(id) === work) S.pathInflight.delete(id);
+    }
+  })();
+  if (depth === 0) S.pathInflight.set(id, work);
+  return work;
 }
 
 async function parentNames(parentId) {
@@ -424,14 +503,35 @@ async function parentNames(parentId) {
 }
 
 async function trashFile(id) {
-  await api(`${DRIVE}/files/${id}?supportsAllDrives=true`, {
+  await api(`${DRIVE}/files/${encodeURIComponent(id)}?supportsAllDrives=true`, {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true })
   });
 }
 
 async function uploadFile(name, bytes, parentId) {
-  const boundary = 'gdpdf' + Math.random().toString(36).slice(2);
   const meta = JSON.stringify({ name, parents: [parentId], mimeType: 'application/pdf' });
+  const size = bytes.byteLength ?? bytes.size ?? 0;
+  if (size > MULTIPART_LIMIT) {
+    const init = await api(`${UPLOAD}/files?uploadType=resumable&supportsAllDrives=true&fields=id,name`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': 'application/pdf',
+        'X-Upload-Content-Length': String(size)
+      },
+      body: meta
+    });
+    const loc = init.headers.get('Location');
+    if (!loc) throw new Error('Drive did not return a resumable upload URL');
+    const r = await fetch(loc, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/pdf' },
+      body: bytes
+    });
+    if (!r.ok) throw new Error(await readApiError(r));
+    return r.json();
+  }
+  const boundary = 'gdpdf' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
   const body = new Blob([
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n`,
     `--${boundary}\r\nContent-Type: application/pdf\r\n\r\n`,
@@ -445,6 +545,18 @@ async function uploadFile(name, bytes, parentId) {
 }
 
 /* ---------- source browser ---------- */
+function fallbackFolderStack(item) {
+  return item.id === 'root'
+    ? [{ id: 'root', name: 'My Drive' }]
+    : [{ id: 'root', name: 'My Drive' }, { id: item.id, name: item.name }];
+}
+
+function setBrowseStack(stack) {
+  S.browse.stack = stack;
+  S.browse.query = '';
+  $('srcSearch').value = '';
+}
+
 async function loadBrowse() {
   const req = ++S.browse.req;
   S.browse.loading = true;
@@ -460,6 +572,7 @@ async function loadBrowse() {
         items = (await listChildren(cur.id)).map((f) => ({ ...f, parentPath: names }));
       }
     } catch (e) {
+      if (req !== S.browse.req) return;
       log(`Could not load Drive: ${e.message}`, 'error');
     }
   }
@@ -470,13 +583,14 @@ async function loadBrowse() {
 }
 
 async function openFromRow(item) {
+  cancelSrcSearch();
   if (S.browse.query) {
+    const req = ++S.browse.req;
     const chain = await getFolderChain(item.id);
-    S.browse.stack = chain.length ? chain : [{ id: 'root', name: 'My Drive' }];
-    S.browse.query = '';
-    $('srcSearch').value = '';
+    if (req !== S.browse.req || !S.signedIn) return;
+    setBrowseStack(chain.length ? chain : fallbackFolderStack(item));
   } else {
-    S.browse.stack = [...S.browse.stack, { id: item.id, name: item.name }];
+    setBrowseStack([...S.browse.stack, { id: item.id, name: item.name }]);
   }
   loadBrowse();
 }
@@ -497,8 +611,8 @@ function renderCrumbs(box, stack, onGo) {
 
 function renderBrowser() {
   renderCrumbs($('srcCrumbs'), S.browse.stack, (i) => {
-    S.browse.stack = S.browse.stack.slice(0, i + 1);
-    S.browse.query = ''; $('srcSearch').value = '';
+    cancelSrcSearch();
+    setBrowseStack(S.browse.stack.slice(0, i + 1));
     loadBrowse();
   });
   const list = $('srcList');
@@ -538,21 +652,35 @@ function renderSelected() {
   $('selCount').textContent = S.selected.size ? `(${S.selected.size})` : '';
   if (!S.selected.size) return box.append(el('div', { class: 'empty', style: 'width:100%' }, 'Nothing selected yet.'));
   for (const item of S.selected.values()) {
-    box.append(el('span', { class: 'chip', title: (item.parentPath || []).join(' / ') + ' / ' + item.name },
+    box.append(el('span', { class: 'chip', title: [...(item.parentPath || []), item.name].join(' / ') },
       el('span', {}, (isFolder(item) ? '📁 ' : '📄 ') + item.name),
-      el('button', { title: 'Remove', onclick: () => { S.selected.delete(item.id); renderSelected(); renderBrowser(); } }, '×')));
+      el('button', { title: 'Remove', 'aria-label': 'Remove ' + item.name, onclick: () => { S.selected.delete(item.id); renderSelected(); renderBrowser(); } }, '×')));
   }
 }
 
 /* ---------- destination picker ---------- */
+function setDestStack(stack) {
+  S.dest.stack = stack;
+  S.dest.query = '';
+  $('destSearch').value = '';
+  S.dest.chosen = null;
+}
+
 function openDest() {
   if (!S.signedIn) return log('Sign in with Google first.', 'error');
+  cancelDestSearch();
   S.dest.query = ''; $('destSearch').value = ''; S.dest.chosen = null;
-  $('destModal').hidden = false;
+  const dlg = $('destModal');
+  if (!dlg.open) dlg.showModal();
   loadDest();
 }
 
-function closeDest() { $('destModal').hidden = true; }
+function closeDest() {
+  cancelDestSearch();
+  S.dest.req++;
+  const dlg = $('destModal');
+  if (dlg.open) dlg.close();
+}
 
 function currentDestChoice() {
   if (S.dest.chosen) return S.dest.chosen;
@@ -572,6 +700,7 @@ async function loadDest() {
         items = await listChildren(S.dest.stack[S.dest.stack.length - 1].id, true);
       }
     } catch (e) {
+      if (req !== S.dest.req) return;
       log(`Could not load folders: ${e.message}`, 'error');
     }
   }
@@ -582,21 +711,22 @@ async function loadDest() {
 }
 
 async function enterDest(f) {
+  cancelDestSearch();
   if (S.dest.query) {
+    const req = ++S.dest.req;
     const chain = await getFolderChain(f.id);
-    S.dest.stack = chain.length ? chain : [{ id: 'root', name: 'My Drive' }];
-    S.dest.query = ''; $('destSearch').value = '';
+    if (req !== S.dest.req || !S.signedIn || !$('destModal').open) return;
+    setDestStack(chain.length ? chain : fallbackFolderStack(f));
   } else {
-    S.dest.stack = [...S.dest.stack, { id: f.id, name: f.name }];
+    setDestStack([...S.dest.stack, { id: f.id, name: f.name }]);
   }
-  S.dest.chosen = null;
   loadDest();
 }
 
 function renderDestModal() {
   renderCrumbs($('destCrumbs'), S.dest.stack, (i) => {
-    S.dest.stack = S.dest.stack.slice(0, i + 1);
-    S.dest.query = ''; $('destSearch').value = ''; S.dest.chosen = null;
+    cancelDestSearch();
+    setDestStack(S.dest.stack.slice(0, i + 1));
     loadDest();
   });
   const list = $('destList');
@@ -611,9 +741,9 @@ function renderDestModal() {
         el('div', { class: 'main' },
           el('button', { class: 'linkish', onclick: (e) => { e.stopPropagation(); enterDest(f); } }, f.name),
           S.dest.query && f.parentPath && f.parentPath.length ? el('small', {}, f.parentPath.join(' / ')) : null));
-      row.addEventListener('click', async () => {
+      row.addEventListener('click', () => {
         const path = S.dest.query
-          ? (await getFolderChain(f.id)).map((c) => c.name)
+          ? [...(f.parentPath || []), f.name]
           : [...S.dest.stack.map((c) => c.name), f.name];
         S.dest.chosen = { id: f.id, path };
         renderDestModal();
@@ -634,12 +764,19 @@ function confirmDest() {
 }
 
 /* ---------- PDF building ---------- */
-function safe(s) { return String(s).replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF]/g, '?'); }
+const WIN_ANSI_UNSAFE = /[^\u0020-\u007E\u00A0-\u00FF\u0152\u0153\u0160\u0161\u0178\u017D\u017E\u0192\u02C6\u02DC\u2013\u2014\u2018-\u201A\u201C-\u201E\u2020-\u2022\u2026\u2030\u2039\u203A\u20AC\u2122]/gu;
+function safe(s) {
+  return String(s)
+    .replace(/[\t\r\n\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, ' ')
+    .replace(WIN_ANSI_UNSAFE, '?');
+}
 
 function wrapText(text, font, size, maxW) {
+  const trimmed = String(text).trim();
+  if (!trimmed) return [''];
   const lines = [];
   let cur = '';
-  for (const w of String(text).split(/\s+/)) {
+  for (const w of trimmed.split(/\s+/)) {
     const test = cur ? cur + ' ' + w : w;
     if (font.widthOfTextAtSize(test, size) <= maxW) { cur = test; continue; }
     if (cur) lines.push(cur);
@@ -695,9 +832,10 @@ function fit(iw, ih) {
 }
 
 async function fetchSourceBytes(f, kind) {
+  const id = encodeURIComponent(f.id);
   const url = kind === 'export'
-    ? `${DRIVE}/files/${f.id}/export?mimeType=application%2Fpdf`
-    : `${DRIVE}/files/${f.id}?alt=media&supportsAllDrives=true`;
+    ? `${DRIVE}/files/${id}/export?mimeType=application%2Fpdf`
+    : `${DRIVE}/files/${id}?alt=media&supportsAllDrives=true`;
   return (await api(url)).arrayBuffer();
 }
 
@@ -720,7 +858,7 @@ async function buildDocument(f, kind) {
     src = await PDFDocument.load(bytes);
     pages = src.getPageCount();
   }
-  await addCover(out, { name: f.name, folder: f.parentPath.join(' / '), type: TYPE_LABEL[kind], pages });
+  await addCover(out, { name: f.name, folder: (f.parentPath || []).join(' / '), type: TYPE_LABEL[kind], pages });
   if (src) {
     const copied = await out.copyPages(src, src.getPageIndices());
     copied.forEach((p) => out.addPage(p));
@@ -742,7 +880,9 @@ async function splitVolumes(doc, size) {
   for (let v = 0; v < count; v++) {
     const start = v * size, end = Math.min(start + size, total);
     const part = await PDFDocument.create();
-    const copied = await part.copyPages(doc, Array.from({ length: end - start }, (_, i) => start + i));
+    const indices = [];
+    for (let i = start; i < end; i++) indices.push(i);
+    const copied = await part.copyPages(doc, indices);
     copied.forEach((p) => part.addPage(p));
     vols.push({ suffix: '_' + String(v + 1).padStart(3, '0'), bytes: await part.save() });
   }
@@ -756,8 +896,16 @@ function downloadBytes(name, bytes) {
   a.click();
 }
 
-const stripExt = (name) => (name.replace(/\.[^.]+$/, '') || 'Untitled');
-const cleanName = (s) => s.replace(/[\\/:*?"<>|]/g, '_').trim();
+const EXT_BY_KIND = {
+  pdf: /\.pdf$/i,
+  jpg: /\.(?:jpe?g|jpe|jfif)$/i,
+  png: /\.png$/i
+};
+function stripExt(name, kind) {
+  const re = kind ? EXT_BY_KIND[kind] : /\.(?:pdf|jpe?g|jpe|jfif|png)$/i;
+  return (re ? name.replace(re, '') : name) || 'Untitled';
+}
+const cleanName = (s) => s.replace(/[\u0000-\u001F\u007F\\/:*?"<>|]/g, '_').trim();
 
 function uniqueName(base, used) {
   let n = base, i = 2;
@@ -776,12 +924,12 @@ async function crawl(folderId, pathArr, out, visited) {
   }
 }
 
-async function expandSelection() {
-  const out = [], seen = new Set();
-  for (const item of Array.from(S.selected.values())) {
+async function expandSelection(items = Array.from(S.selected.values())) {
+  const out = [], seen = new Set(), visited = new Set();
+  for (const item of items) {
     if (isFolder(item)) {
       const found = [];
-      await crawl(item.id, [...(item.parentPath || []), item.name], found, new Set());
+      await crawl(item.id, [...(item.parentPath || []), item.name], found, visited);
       for (const f of found) if (!seen.has(f.id)) { seen.add(f.id); out.push(f); }
     } else if (!seen.has(item.id)) {
       seen.add(item.id);
@@ -792,6 +940,15 @@ async function expandSelection() {
 }
 
 /* ---------- run ---------- */
+function setRunning(on) {
+  S.running = on;
+  $('runBtn').disabled = on;
+  $('resetBtn').disabled = on;
+  $('chooseDest').disabled = on;
+  $('saveMode').disabled = on;
+  renderAuth();
+}
+
 async function runJob() {
   if (S.running) return;
   if (!PDFDocument) return log('PDF library unavailable. Reload the page or restore the vendor folder.', 'error');
@@ -801,7 +958,7 @@ async function runJob() {
   $('pagesPerVol').value = pagesPer;
   const consolidate = $('optConsolidate').checked;
   const cleanup = consolidate && $('optCleanup').checked;
-  const outName = cleanName($('outputName').value) || 'Consolidated';
+  const outName = cleanName($('outputName').value).replace(/\.pdf$/i, '').trim() || 'Consolidated';
 
   if (!S.selected.size) return log('Select at least one file or folder first.', 'error');
   if (mode === 'drive') {
@@ -809,12 +966,9 @@ async function runJob() {
     if (!S.dest.id) { log('Choose a destination folder first.', 'error'); return openDest(); }
   }
 
-  S.running = true;
-  $('runBtn').disabled = true;
-  $('resetBtn').disabled = true;
-  $('chooseDest').disabled = true;
-  $('saveMode').disabled = true;
-  const stats = { files: 0, volumes: 0, skipped: [] };
+  const selection = Array.from(S.selected.values());
+  setRunning(true);
+  const stats = { volumes: 0, skipped: [] };
   const trashIds = [];
   let cleanupStarted = false, confirmed = 0;
   let combined;
@@ -823,10 +977,9 @@ async function runJob() {
 
   try {
     if (mode === 'drive') await ensureToken();
-    log(`Expanding ${S.selected.size} selection(s)…`);
-    const files = await expandSelection();
+    log(`Expanding ${selection.length} selection(s)…`);
+    const files = await expandSelection(selection);
     if (!files.length) throw new Error('No files found in the selection');
-    stats.files = files.length;
     log(`${files.length} file(s) found. Generating PDFs at ${pagesPer} pages per volume.`);
 
     if (consolidate) combined = await PDFDocument.create();
@@ -855,7 +1008,7 @@ async function runJob() {
       }
       try {
         const doc = await buildDocument(f, kind);
-        const base = cleanName(stripExt(f.name)) || 'Untitled';
+        const base = cleanName(stripExt(f.name, kind)) || 'Untitled';
         const vols = cleanup && mode === 'local' ? [] : await splitVolumes(doc, pagesPer);
         for (const v of vols) {
           await emit(`${base}${v.suffix}`, v.bytes, false);
@@ -907,11 +1060,7 @@ async function runJob() {
     if (trashIds.length) log(`${trashIds.length} generated PDF(s) were kept in Drive because the run did not finish.`, 'error');
     setProgress(0, 1, 'Stopped');
   } finally {
-    S.running = false;
-    $('runBtn').disabled = false;
-    $('resetBtn').disabled = false;
-    $('chooseDest').disabled = false;
-    $('saveMode').disabled = false;
+    setRunning(false);
   }
 }
 
@@ -923,6 +1072,7 @@ function renderAuth() {
     const input = el('input', { type: 'text', id: 'clientIdInput', placeholder: 'xxxxxxxx.apps.googleusercontent.com', autocomplete: 'off' });
     body.append(
       el('p', { class: 'hint' }, 'This tool turns Google Drive folders into PDFs. To connect it to your Drive, it needs a Google client ID of your own: a free, one-time setup, explained in the notes below. The ID is not a secret and is remembered in this browser.'),
+      el('label', { for: 'clientIdInput' }, 'Google OAuth client ID'),
       input,
       el('div', { style: 'margin-top:10px' }, el('button', {
         class: 'primary',
@@ -939,17 +1089,20 @@ function renderAuth() {
   if (S.signedIn) {
     body.append(
       el('div', { class: 'who' }, S.user && S.user.name ? S.user.name : 'Signed in', el('span', {}, S.user && S.user.email ? S.user.email : '')),
-      el('button', { class: 'ghost', onclick: signOut }, 'Sign out')
+      el('button', { class: 'ghost', onclick: signOut, disabled: S.running }, 'Sign out')
     );
   } else {
     body.append(
       el('p', { class: 'hint' }, 'Sign in with your Google account to browse Drive and save output.'),
-      el('button', { class: 'primary', onclick: signIn, disabled: !S.tokenClient }, S.tokenClient ? 'Sign in with Google' : 'Loading Google sign-in…')
+      S.gisError
+        ? el('button', { class: 'primary', onclick: () => initAuth(true) }, 'Retry Google sign-in')
+        : el('button', { class: 'primary', onclick: signIn, disabled: !S.tokenClient || S.running }, S.tokenClient ? 'Sign in with Google' : 'Loading Google sign-in…')
     );
   }
   body.append(el('div', { style: 'margin-top:12px' }, el('button', {
     class: 'linkish',
-    onclick: () => { S.clientId = ''; storeClientId(''); S.tokenClient = null; signOut(); renderAuth(); }
+    disabled: S.running,
+    onclick: () => { S.authReq++; S.clientId = ''; storeClientId(''); S.tokenClient = null; S.gisError = false; signOut(); }
   }, 'Change client ID')));
 }
 
@@ -988,7 +1141,10 @@ function renderAll() {
 }
 
 function resetAll() {
+  if (S.running) return;
+  closeDest();
   S.selected.clear();
+  S.dest.chosen = null;
   S.dest.id = null; S.dest.path = null;
   $('pagesPerVol').value = CONFIG.pagesDefault;
   $('outputName').value = 'Consolidated';
@@ -1014,17 +1170,28 @@ document.addEventListener('DOMContentLoaded', () => {
   $('destConfirm').addEventListener('click', confirmDest);
   $('destCancel').addEventListener('click', closeDest);
   $('destClose').addEventListener('click', closeDest);
-  $('destModal').addEventListener('click', (e) => { if (e.target === $('destModal')) closeDest(); });
+  $('destModal').addEventListener('close', () => { cancelDestSearch(); S.dest.req++; });
+  if (!('closedBy' in HTMLDialogElement.prototype)) {
+    $('destModal').addEventListener('click', (e) => {
+      const dlg = $('destModal');
+      if (e.target !== dlg) return;
+      const r = dlg.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) closeDest();
+    });
+  }
 
-  let t1;
   $('srcSearch').addEventListener('input', (e) => {
-    clearTimeout(t1);
-    t1 = setTimeout(() => { S.browse.query = e.target.value.trim(); loadBrowse(); }, 350);
+    cancelSrcSearch();
+    srcSearchTimer = setTimeout(() => { S.browse.query = e.target.value.trim(); loadBrowse(); }, 350);
   });
-  let t2;
   $('destSearch').addEventListener('input', (e) => {
-    clearTimeout(t2);
-    t2 = setTimeout(() => { S.dest.query = e.target.value.trim(); S.dest.chosen = null; loadDest(); }, 350);
+    cancelDestSearch();
+    destSearchTimer = setTimeout(() => {
+      if (!$('destModal').open) return;
+      S.dest.query = e.target.value.trim();
+      S.dest.chosen = null;
+      loadDest();
+    }, 350);
   });
 
   renderAll();
